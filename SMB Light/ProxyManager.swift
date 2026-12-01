@@ -5,47 +5,62 @@ import os
 class ProxyManager {
     
     /// Включает или выключает SOCKS прокси через вызов системной утилиты networksetup
-    static func setSocksProxy(enabled: Bool) -> Bool {
+    static func setSocksProxy(enabled: Bool, completion: @escaping (Bool) -> Void) {
         // Узнаем системное имя интерфейса (например, en0)
         guard let interfaceName = getPrimaryInterfaceName() else {
             Logger.system.error("Не удалось определить активный интерфейс")
-            return false
+            completion(false)
+            return
         }
         
         // Узнаем человеческое имя интерфейса для networksetup (например, "Wi-Fi" или "Ethernet")
-        guard let hardwareName = getHardwareName(for: interfaceName) else {
-            Logger.system.error("Не удалось определить имя сети для \(interfaceName)")
-            return false
-        }
-        
-        let state = enabled ? "on" : "off"
-        
-        // Запускаем утилиту напрямую (без sudo), доступно для группы администраторов
-        let task = Process()
-        task.launchPath = "/usr/sbin/networksetup"
-        task.arguments = ["-setsocksfirewallproxystate", hardwareName, state]
-        
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-    
-        do {
-            try task.run()
-            task.waitUntilExit()
-            
-            // Если статус завершения 0 - команда успешно выполнена
-            if task.terminationStatus == 0 {
-                return true
-            } else {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if let output = String(data: data, encoding: .utf8) {
-                    Logger.system.error("Ошибка networksetup: \(output)")
-                }
-                return false
+        getHardwareName(for: interfaceName) { hardwareName in
+            guard let hardwareName = hardwareName else {
+                Logger.system.error("Не удалось определить имя сети для \(interfaceName)")
+                completion(false)
+                return
             }
-        } catch {
-            Logger.system.error("Ошибка запуска Process: \(error)")
-            return false
+            
+            let state = enabled ? "on" : "off"
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+            task.arguments = ["-setsocksfirewallproxystate", hardwareName, state]
+            
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            
+            var outputData = Data()
+            let outputLock = NSLock()
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if !chunk.isEmpty {
+                    outputLock.lock()
+                    outputData.append(chunk)
+                    outputLock.unlock()
+                }
+            }
+            
+            task.terminationHandler = { process in
+                pipe.fileHandleForReading.readabilityHandler = nil
+                if process.terminationStatus == 0 {
+                    completion(true)
+                } else {
+                    outputLock.lock()
+                    let output = String(data: outputData, encoding: .utf8) ?? ""
+                    outputLock.unlock()
+                    Logger.system.error("Ошибка networksetup: \(output)")
+                    completion(false)
+                }
+            }
+            
+            do {
+                try task.run()
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                Logger.system.error("Ошибка запуска Process: \(error)")
+                completion(false)
+            }
         }
     }
     
@@ -61,19 +76,30 @@ class ProxyManager {
     }
     
     /// Вспомогательная функция: превращает "en0" в красивое имя (например, "Wi-Fi")
-    private static func getHardwareName(for bsdName: String) -> String? {
+    private static func getHardwareName(for bsdName: String, completion: @escaping (String?) -> Void) {
         let task = Process()
-        task.launchPath = "/usr/sbin/networksetup"
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         task.arguments = ["-listnetworkserviceorder"]
         
         let pipe = Pipe()
         task.standardOutput = pipe
         
-        do {
-            try task.run()
-            task.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let output = String(data: data, encoding: .utf8) else { return nil }
+        var outputData = Data()
+        let outputLock = NSLock()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if !chunk.isEmpty {
+                outputLock.lock()
+                outputData.append(chunk)
+                outputLock.unlock()
+            }
+        }
+        
+        task.terminationHandler = { _ in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            outputLock.lock()
+            let output = String(data: outputData, encoding: .utf8) ?? ""
+            outputLock.unlock()
             
             let lines = output.components(separatedBy: .newlines)
             for i in 0..<lines.count {
@@ -82,15 +108,21 @@ class ProxyManager {
                     if i > 0 {
                         let nameLine = lines[i-1]
                         if let name = nameLine.components(separatedBy: ") ").last {
-                            return name
+                            completion(name)
+                            return
                         }
                     }
                 }
             }
-        } catch {
-            return nil
+            completion(nil)
         }
-        return nil
+        
+        do {
+            try task.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            completion(nil)
+        }
     }
 
     /// Проверяет, включен ли сейчас SOCKS прокси на системном уровне (работает без паролей)

@@ -207,7 +207,7 @@ struct DriveRowView: View {
                 .onSubmit {
                     SettingsManager.shared.validateAndClean()
                 }
-                .onChange(of: isNameFocused) { isFocused in
+                .onChange(of: isNameFocused) { _, isFocused in
                     // 2. Если фокус пропал (стал false), сохраняем чистовик
                     if !isFocused {
                         SettingsManager.shared.validateAndClean()
@@ -220,7 +220,7 @@ struct DriveRowView: View {
                 .onSubmit {
                     SettingsManager.shared.validateAndClean()
                 }
-                .onChange(of: isPathFocused) { isFocused in
+                .onChange(of: isPathFocused) { _, isFocused in
                     // 2. Если фокус пропал (стал false), сохраняем чистовик
                     if !isFocused {
                         SettingsManager.shared.validateAndClean()

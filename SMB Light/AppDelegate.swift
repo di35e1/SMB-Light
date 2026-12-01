@@ -18,6 +18,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     
     var isImportPanelOpen = false // Флаг для защиты от двойного открытия окна импорта
     let settings = SettingsManager.shared
+    private var mountedMap: [String: String] = [:]
+    private var isRefreshingMountedMap = false
 
     
     func setupBindings() {
@@ -164,9 +166,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         
-        // Получаем словарь [путь: точка_монтирования]
-        let mountedMap = getMountedSMBDrives()
-        
+        fetchMountedSMBDrives { [weak self] mountedMap in
+            self?.mountedMap = mountedMap
+            self?.applyStatus(mountedMap: mountedMap)
+        }
+    }
+    
+    private func applyStatus(mountedMap: [String: String]) {
         let currentTheme = IconTheme.get(theme: settings.theme)
         var highlights: [String] = []
         
@@ -205,17 +211,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         
     }
 
-    func getMountedSMBDrives() -> [String: String] {
-        let task = Process()
-        let pipe = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/sbin/mount")
-        task.arguments = ["-t", "smbfs"]
-        task.standardOutput = pipe
-        try? task.run()
+    private func fetchMountedSMBDrives(completion: @escaping ([String: String]) -> Void) {
+        if isRefreshingMountedMap {
+            completion(mountedMap)
+            return
+        }
+        isRefreshingMountedMap = true
         
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        
+        DispatchQueue.global(qos: .utility).async {
+            let task = Process()
+            let pipe = Pipe()
+            task.executableURL = URL(fileURLWithPath: "/sbin/mount")
+            task.arguments = ["-t", "smbfs"]
+            task.standardOutput = pipe
+            
+            var mapping: [String: String] = [:]
+            do {
+                try task.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                let output = String(data: data, encoding: .utf8) ?? ""
+                mapping = Self.parseMountedSMBDrives(output)
+            } catch {
+                Logger.network.error("Failed to read mounted SMB drives: \(error)")
+            }
+            
+            DispatchQueue.main.async {
+                self.isRefreshingMountedMap = false
+                completion(mapping)
+            }
+        }
+    }
+    
+    private static func parseMountedSMBDrives(_ output: String) -> [String: String] {
         var mapping: [String: String] = [:]
         let lines = output.components(separatedBy: .newlines)
         
@@ -235,7 +263,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 
                 let cleanPath = path.removingPercentEncoding?.lowercased() ?? path.lowercased()
                 mapping[cleanPath] = volumePath
-                // mapping[path.lowercased()] = volumePath
             }
         }
         return mapping
@@ -246,25 +273,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleProxy(_ sender: NSMenuItem) {
         let isCurrentlyOn = sender.state == .on
         let newState = !isCurrentlyOn
-        let success = ProxyManager.setSocksProxy(enabled: newState)
+        sender.isEnabled = false
         
-        if success {
-            sender.state = newState ? .on : .off
-            sender.title = newState ? "Disable SOCKS Proxy" : "Enable SOCKS Proxy"
-            Logger.network.info("SOCKS proxy status changed: \(newState)")
-        } else {
-            Logger.network.error("Failed to change proxy status")
+        ProxyManager.setSocksProxy(enabled: newState) { [weak sender] success in
+            DispatchQueue.main.async {
+                sender?.isEnabled = true
+                if success {
+                    sender?.state = newState ? .on : .off
+                    sender?.title = newState ? "Disable SOCKS Proxy" : "Enable SOCKS Proxy"
+                    Logger.network.info("SOCKS proxy status changed: \(newState)")
+                } else {
+                    Logger.network.error("Failed to change proxy status")
+                }
+            }
         }
     }
     
     @objc func driveClicked(_ sender: NSMenuItem) {
         guard let drive = sender.representedObject as? Drive else { return }
         
-        // Получаем карту текущих подключений (путь из настроек : реальный путь в /Volumes)
-        let mountedMap = getMountedSMBDrives()
-        
-        // Ищем, смонтирован ли диск (игнорируя регистр)
-        if let volumePath = mountedMap[drive.path.lowercased()] {
+        fetchMountedSMBDrives { [weak self] mountedMap in
+            self?.mountedMap = mountedMap
+            
+            // Ищем, смонтирован ли диск (игнорируя регистр)
+            if let volumePath = mountedMap[drive.path.lowercased()] {
             // ДИСК УЖЕ ПОДКЛЮЧЕН: Открываем его в Finder
             let url = URL(fileURLWithPath: volumePath)
             NSWorkspace.shared.open(url)
@@ -273,9 +305,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // ДИСК НЕ ПОДКЛЮЧЕН: Выполняем стандартное монтирование
             Logger.network.info("Диск не подключен, запускаю SMB-подключение: \(drive.path)")
 
-            let urlString = "smb://\(drive.path)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            if let url = URL(string: urlString) {
-                NSWorkspace.shared.open(url)
+                let urlString = "smb://\(drive.path)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                if let url = URL(string: urlString) {
+                    NSWorkspace.shared.open(url)
+                }
             }
         }
     }
@@ -296,18 +329,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Нет, я еще подумаю")
         
         if alert.runModal() == .alertFirstButtonReturn {
-            let mountedMap = getMountedSMBDrives()
-            let allDrives = SettingsManager.shared.priorityDrives + SettingsManager.shared.storageDrives
-            
-            for drive in allDrives {
-                // Ищем реальную точку монтирования по пути из настроек
-                if let volumePath = mountedMap[drive.path.lowercased()] {
-                    Logger.network.info("Принудительное размонтирование: \(volumePath)")
-                    
-                    let task = Process()
-                    task.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-                    task.arguments = ["unmount", "force", volumePath]
-                    try? task.run()
+            fetchMountedSMBDrives { mountedMap in
+                let allDrives = SettingsManager.shared.priorityDrives + SettingsManager.shared.storageDrives
+                
+                for drive in allDrives {
+                    // Ищем реальную точку монтирования по пути из настроек
+                    if let volumePath = mountedMap[drive.path.lowercased()] {
+                        Logger.network.info("Принудительное размонтирование: \(volumePath)")
+                        
+                        let task = Process()
+                        task.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+                        task.arguments = ["unmount", "force", volumePath]
+                        task.terminationHandler = { process in
+                            if process.terminationStatus != 0 {
+                                Logger.network.error("diskutil unmount failed for \(volumePath): \(process.terminationStatus)")
+                            }
+                        }
+                        do {
+                            try task.run()
+                        } catch {
+                            Logger.network.error("Failed to start diskutil for \(volumePath): \(error)")
+                        }
+                    }
                 }
             }
         }
